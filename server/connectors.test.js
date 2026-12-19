@@ -373,8 +373,33 @@ test('the record player card asks Spotify for the right call and reports a refus
     return new Response(JSON.stringify({ error: { status: 401, message: 'Permissions missing' } }), { status: 401 });
   };
   await assert.rejects(() => spotifyControl(entry, 'play', { fetch: noPerm }), /Reconnect Spotify in Settings/);
-  // The device is looked up first, then the play call is tried twice (the second after a forced refresh).
-  assert.deepEqual(hit, ['/v1/me/player', '/v1/me/player/play', '/v1/me/player/play']);
+  // Play is tried twice (the second after a forced refresh) and a missing scope stops there, with no device lookup.
+  assert.deepEqual(hit, ['/v1/me/player/play', '/v1/me/player/play']);
+
+  // Resuming: a bodyless play targets the active device and works after a pause. A stale device_id is not sent.
+  const resumeCalls = [];
+  const resume = async (url, init) => { resumeCalls.push(`${init?.method} ${new URL(url).pathname}${new URL(url).search}`); return new Response(null, { status: 204 }); };
+  await spotifyControl(entry, 'play', { fetch: resume });
+  assert.deepEqual(resumeCalls, ['PUT /v1/me/player/play']);
+
+  // No active device (404): pick a non-restricted device, move the paused session there and resume on it.
+  const movedCalls = [];
+  const noActive = async (url, init) => {
+    const u = new URL(url);
+    movedCalls.push(`${init?.method} ${u.pathname}${u.search}`);
+    if (u.pathname.endsWith('/devices')) return new Response(JSON.stringify({ devices: [{ id: 'restricted', is_restricted: true }, { id: 'ok-device', is_restricted: false }] }), { status: 200 });
+    if (u.pathname === '/v1/me/player' && init?.method === 'PUT') return new Response(null, { status: 204 });
+    if (u.pathname.endsWith('/play') && !u.search) return new Response(JSON.stringify({ error: { status: 404, message: 'Player command failed: No active device found' } }), { status: 404 });
+    return new Response(null, { status: 204 });
+  };
+  await spotifyControl(entry, 'play', { fetch: noActive });
+  assert.deepEqual(movedCalls, ['PUT /v1/me/player/play', 'GET /v1/me/player/devices', 'PUT /v1/me/player', 'PUT /v1/me/player/play?device_id=ok-device']);
+
+  // Only a restricted device is available: say so instead of sending a device_id Spotify will refuse.
+  const onlyRestricted = async (url) => new URL(url).pathname.endsWith('/devices')
+    ? new Response(JSON.stringify({ devices: [{ id: 'r', is_restricted: true }] }), { status: 200 })
+    : new Response(JSON.stringify({ error: { status: 403, message: 'Player command failed: Restriction violated' } }), { status: 403 });
+  await assert.rejects(() => spotifyControl(entry, 'play', { fetch: onlyRestricted }), /restricted/);
   const view = connectorView({ conn: { spotify: { value: 'Spotify', tokens: { refresh: 'r', scope: 'user-read-playback-state' }, data: null } } });
   assert.equal(view[0].warning, 'Reconnect to allow play and pause.');
   const fresh = connectorView({ conn: { spotify: { value: 'Spotify', tokens: { refresh: 'r', scope: 'user-read-playback-state user-modify-playback-state' }, data: null } } });

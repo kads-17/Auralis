@@ -1200,13 +1200,6 @@ button.ghost.small { padding: 8px 14px; font-size: 15px; box-shadow: 0 3px 0 var
 .members li.conn input { flex: 1 1 140px; min-width: 0; }
 .members li.conn button { margin-left: auto; }
 .members li.conn .rate { opacity: 0.7; font-size: 11px; }
-/* The record player opens Settings on the Spotify row; this is what lights it up. */
-.members li.conn.flash { animation: connFlash 1.8s ease-out; }
-@keyframes connFlash {
-  0%, 45% { box-shadow: 0 0 0 3px var(--blue); border-radius: var(--r); }
-  100% { box-shadow: 0 0 0 0 transparent; border-radius: var(--r); }
-}
-
 /* What a click will do, next to the pointer (or over a tapping finger). */
 #tip { position: fixed; z-index: 60; pointer-events: none; padding: 4px 9px; border-radius: 8px; background: var(--ink); color: #fff; font-size: 13px; font-weight: 600; white-space: nowrap; }
 

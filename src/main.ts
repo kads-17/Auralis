@@ -1413,16 +1413,6 @@ function tapAt(e: PointerEvent) {
     const what = soundName(clicked.item);
     toast(toggleSound(clicked.item) ? `🔊 ${what} on. Click the ${ITEMS[clicked.item as ItemKey].name.toLowerCase()} again to stop.` : `${what} off.`);
   }
-  // The record player belongs to Spotify now, and it has no loop of its own to fall back on: with an account
-  // linked a click carries on (or stops) what I was listening to, and with none it opens Settings on the
-  // Spotify row, because a silent console should not look broken.
-  if (clicked?.item === 'recordPlayer' && hit.m.id === myId) {
-    const np = myMember()?.nowPlaying;
-    if (!spotifyLinked()) { openSpotifySettings(); return; }
-    if (np?.track && np.playing !== false) { spotifyControl('pause'); toast('⏸ Spotify paused.'); }
-    else { spotifyControl('play'); toast('▶ Back to Spotify.'); }
-    return;
-  }
   if (clicked?.item === 'deskCalendar') { if (hit.m.id === myId) setPanel('calendar'); else toast(esc(examLabel(hit.m))); return; }
   // A housemate's desk: leave them a note. A lamp in my own room: switch it on or off.
   if (clicked && hit.m.id !== myId && (ITEMS[clicked.item as ItemKey] as { table?: boolean }).table) { writeNote(hit.m.id); return; }
@@ -2245,10 +2235,9 @@ function render(t: number, dt: number) {
     ctx.lineWidth = Math.max(2, fs / 4);
     ctx.strokeStyle = 'rgba(43,37,48,0.75)';
     ctx.fillStyle = '#ffe08a';
-    const shown = text.length > 34 ? `${text.slice(0, 33)}…` : text;
     const sx = (view.ox + x * T + 8) * scale, sy = (view.oy + y * T - 4) * scale;
-    ctx.strokeText(shown, sx, sy);
-    ctx.fillText(shown, sx, sy);
+    ctx.strokeText(text, sx, sy);
+    ctx.fillText(text, sx, sy);
   }
   paintSpotifyCard(); // DOM over the canvas, placed once this frame's camera is settled
 
@@ -2554,7 +2543,7 @@ function maybeShowHouseItemsTour() {
         if (f.item in GUIDE_TIPS) text = `${where}. ${(GUIDE_TIPS as Record<string, string>)[f.item]}`;
         else if (isSing) text = `${where}. Click to sing: a pose, floating notes and a spotlight, just for show.`;
         else if (isMusic) text = f.item === 'recordPlayer'
-          ? `${where}. Click to carry on listening in Spotify, or to link it.`
+          ? `${where}. Click to dance. With Spotify linked, hover it for play, pause and skip.`
           : `${where}. Click to play music (shared with the house).`;
         else if (isWatch) text = `${where}. Watch videos together with housemates here.`;
         rows.push({ item: f.item, title: it.name, text });
@@ -3542,7 +3531,7 @@ const CRAFT_LABELS: Record<string, string> = {
 const ACT_LABELS: Record<string, string> = { sit: 'Sit', sleep: 'Nap (5-min break)', bounce: 'Bounce', lift: 'Work out', pullup: 'Pull-ups', run: 'Run', punch: 'Box', bike: 'Ride', stretch: 'Stretch', band: 'Work out' };
 const USE_LABELS: Record<string, string> = {
   water: 'Water', read: 'Study here', snack: 'Snack (2-min break)', tea: 'Tea (2-min break)', primp: 'Change your look', dress: 'Change your look',
-  stargaze: 'Stargaze', feed: 'Feed the pets', sing: 'Sing', music: 'Play music', strum: 'Play guitar', drum: 'Drum', dj: 'DJ', warm: 'Warm up', wind: 'Wind it up',
+  stargaze: 'Stargaze', feed: 'Feed the pets', sing: 'Sing', music: 'Play music', strum: 'Play guitar', drum: 'Drum', dj: 'DJ', warm: 'Warm up', wind: 'Wind it up', dance: 'Dance',
 };
 const cap = (s: string) => s[0].toUpperCase() + s.slice(1);
 
@@ -3728,7 +3717,13 @@ const spotifyLinked = () => !!me.connectors?.some((c) => c.id === 'spotify');
 let spotifySpot: { x: number; y: number } | null = null; // my record player where this frame drew it, in world px
 
 type SpotifyAction = 'play' | 'pause' | 'next' | 'previous';
+// One control request at a time: a double-click while Spotify is still answering would send pause and play
+// together, and the two commands can arrive in either order. The lock covers the request only, so the next
+// click after the answer always works.
+let spotifyBusy = false;
 function spotifyControl(action: SpotifyAction) {
+  if (spotifyBusy) return;
+  spotifyBusy = true;
   fetch(`${apiBase}/api/connectors/spotify/control`, {
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
@@ -3738,7 +3733,8 @@ function spotifyControl(action: SpotifyAction) {
       const j = (await r.json().catch(() => ({}))) as { error?: string };
       if (!r.ok) toast(esc(j.error ?? 'Spotify did not answer.'), 'error');
     })
-    .catch(() => toast('Could not reach the server.', 'error'));
+    .catch(() => toast('Could not reach the server.', 'error'))
+    .finally(() => { spotifyBusy = false; });
 }
 
 // The card is DOM and the console is canvas: both are placed from the same camera, so zooming and panning
@@ -5421,19 +5417,6 @@ function openSettings() {
   if (!settingsDialog.open) settingsDialog.showModal();
 }
 
-// The record player sends people here when nothing is linked: the dialog, scrolled to Connectors with the
-// Spotify row lit, so the row to press is the one thing they see.
-function openSpotifySettings() {
-  if (me.spotifyOk === false) { toast('Spotify is not available for your account.', 'error'); return; }
-  openSettings();
-  const li = settingsDialog.querySelector<HTMLElement>('#connList li[data-conn="spotify"]');
-  if (!li) return;
-  li.scrollIntoView({ block: 'center' });
-  li.classList.remove('flash');
-  void li.offsetWidth; // restart the animation when the row is lit twice in a row
-  li.classList.add('flash');
-  window.setTimeout(() => li.classList.remove('flash'), 1800);
-}
 $('#settings').addEventListener('click', openSettings);
 $('#settingsClose').addEventListener('click', () => settingsDialog.close());
 $('#settingsX').addEventListener('click', () => settingsDialog.close());

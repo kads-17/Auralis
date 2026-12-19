@@ -328,7 +328,7 @@ const impl = {
     if (!item?.name) return { data: { track: null, artist: null, playing: false }, label: 'Spotify' };
     return {
       data: {
-        track: String(item.name).slice(0, 80),
+        track: String(item.name),
         artist: (item.artists ?? []).map((a) => a.name).filter(Boolean).join(', ').slice(0, 80),
         playing: json?.is_playing !== false, // paused is still "here", but the card's button must say Play
         at: now,
@@ -401,48 +401,80 @@ async function spotifyAccess(tokens, f) {
 // Playback control for the record player's card. Spotify allows it only on Premium, with an active device, and
 // only when the sign-in asked for `user-modify-playback-state` — each refusal is a sentence for the row, not an
 // exception in a save.
-const SPOTIFY_CALLS = {
-  play: ['PUT', 'play'], pause: ['PUT', 'pause'], next: ['POST', 'next'], previous: ['POST', 'previous'],
-};
+const SPOTIFY_METHODS = { play: 'PUT', pause: 'PUT', next: 'POST', previous: 'POST' };
+const SPOTIFY_PLAYER = 'https://api.spotify.com/v1/me/player';
 export async function spotifyControl(entry, action, { fetch: f = fetch } = {}) {
-  const call = SPOTIFY_CALLS[String(action)];
-  if (!call) throw new Error('The record player cannot do that.');
+  const kind = String(action);
+  const verb = SPOTIFY_METHODS[kind];
+  if (!verb) throw new Error('The record player cannot do that.');
   if (!spotifyConfigured()) throw new Error('Spotify is not set up on this server.');
   if (!entry?.tokens?.refresh) throw new Error('Spotify needs reconnecting.');
-  // Resuming needs a device. After a pause asked for over the API the phone can drop off "active", and a
-  // bodyless PUT /play then answers 404, which reads as "play does nothing". Name the device we can see so
-  // playback moves back to it; next/pause already act on whatever is playing.
-  let query = '';
   let access = await spotifyAccess(entry.tokens, f);
-  if (call[1] === 'play') {
-    const state = await f('https://api.spotify.com/v1/me/player', {
-      headers: { authorization: `Bearer ${access}` }, signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-    const device = (await state.json().catch(() => null))?.device?.id;
-    if (device) query = `?device_id=${encodeURIComponent(device)}`;
-  }
-  const url = `https://api.spotify.com/v1/me/player/${call[1]}${query}`;
-  const send = (token) => f(url, {
-    method: call[0], headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(TIMEOUT_MS),
+  const send = (method, path, token, body) => f(`${SPOTIFY_PLAYER}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  let res = await send(access);
-  if (res.status === 401) {
-    // A dead access token and a missing permission both answer 401 ("The access token expired" vs
-    // "Permissions missing"). One forced refresh tells them apart: a new token fixes the first, never the second.
-    entry.tokens.expires = 0;
-    access = await spotifyAccess(entry.tokens, f);
-    res = await send(access);
+  // A dead access token and a missing permission both answer 401 ("The access token expired" vs
+  // "Permissions missing"). One forced refresh tells them apart: a new token fixes the first, never the second.
+  const sendReady = async (method, path, body) => {
+    let res = await send(method, path, access, body);
+    if (res.status === 401) {
+      entry.tokens.expires = 0;
+      access = await spotifyAccess(entry.tokens, f);
+      res = await send(method, path, access, body);
+    }
+    return res;
+  };
+  const readWhy = async (res) => String((await res.json().catch(() => null))?.error?.message ?? '');
+  const fail = (res, why) => {
+    // Spotify says "Permissions missing" (401), "Premium required" (403) or "Restriction violated" (403).
+    if (/permission/i.test(why)) throw new Error('Reconnect Spotify in Settings to allow play and pause: the new permission was not granted when it was linked.');
+    if (/premium/i.test(why)) throw new Error('Spotify playback control needs a Premium account.');
+    if (res.status === 401) throw new Error('Spotify rejected the sign-in; reconnect it in Settings.');
+    if (/restriction/i.test(why)) throw new Error('Spotify will not change playback on this device because it is restricted. Try another Spotify device.');
+    if (res.status === 403) throw new Error('Spotify will not change playback on this account or device.');
+    if (res.status === 404) throw new Error('No Spotify device is active. Play something once, then try again.');
+    if (res.status === 429) throw new Error('Spotify is rate-limiting us; trying again in a moment.');
+    throw new Error(`Spotify answered ${res.status}${why ? `: ${why}` : ''}.`);
+  };
+
+  if (kind === 'play') {
+    // Resume on the active device first, with no device_id. After a pause asked for over the API the phone can
+    // stop counting as active, and passing a device_id that Spotify does not see as active answers 403
+    // "Restriction violated" - the bug that made a paused song refuse to resume. A bodyless PUT /play resumes
+    // the paused track where it stopped on whatever device is active.
+    let res = await sendReady('PUT', '/play');
+    if (res.ok) return;
+    let why = await readWhy(res);
+    // With no active device (404), or a device that refuses the command (403 other than Premium / missing
+    // scope), find a device that accepts commands and move the paused session there, then resume on it.
+    if (res.status === 404 || (res.status === 403 && !/premium|permission/i.test(why))) {
+      const listed = await sendReady('GET', '/devices');
+      if (!listed.ok) return fail(listed, await readWhy(listed));
+      const json = await listed.json().catch(() => null);
+      const devices = Array.isArray(json?.devices) ? json.devices : [];
+      const target = devices.find((d) => d?.id && !d.is_restricted);
+      if (!target) {
+        if (devices.some((d) => d?.id && d.is_restricted)) {
+          throw new Error('Spotify will not change playback on this device because it is restricted. Try another Spotify device.');
+        }
+        throw new Error('No Spotify device is active. Play something once, then try again.');
+      }
+      // Transfer without starting playback, so the paused track and its position move across; then resume it.
+      const move = await sendReady('PUT', '', { device_ids: [target.id], play: false });
+      if (!move.ok) return fail(move, await readWhy(move));
+      res = await sendReady('PUT', `/play?device_id=${encodeURIComponent(target.id)}`);
+      if (res.ok) return;
+      why = await readWhy(res);
+    }
+    return fail(res, why);
   }
-  const body = await res.json().catch(() => null);
-  const why = String(body?.error?.message ?? '');
-  // Spotify says "Permissions missing" (401) or "Premium required" (403); the row needs the human sentence.
-  if (/permission/i.test(why)) throw new Error('Reconnect Spotify in Settings to allow play and pause: the new permission was not granted when it was linked.');
-  if (/premium/i.test(why)) throw new Error('Spotify playback control needs a Premium account.');
-  if (res.status === 401) throw new Error('Spotify rejected the sign-in; reconnect it in Settings.');
-  if (res.status === 403) throw new Error('Spotify will not change playback on this account or device.');
-  if (res.status === 404) throw new Error('No Spotify device is active. Play something once, then try again.');
-  if (res.status === 429) throw new Error('Spotify is rate-limiting us; trying again in a moment.');
-  if (!res.ok) throw new Error(`Spotify answered ${res.status}${why ? `: ${why}` : ''}.`);
+
+  const res = await sendReady(verb, `/${kind}`);
+  if (res.ok) return;
+  return fail(res, await readWhy(res));
 }
 
 // Consistency is its own reward, once per run, and never inside the daily cap: 3 and 7 days, then every 15 days
